@@ -149,6 +149,18 @@ export function createSurfaceSplit(
     throw new Error(`Unexpected tmux split-window output: ${pane}`);
   }
 
+  // Pane-scoped remain-on-exit: a finished pane stays visible (dead shell with
+  // its last screen) so abnormal ends can be inspected; the boss loop skips
+  // the kill for abnormal exits. Best-effort — never break spawning on it.
+  try {
+    execFileSync("tmux", ["set-option", "-p", "-t", pane, "remain-on-exit", "on"], {
+      encoding: "utf8",
+    });
+  } catch {
+    // Older tmux without pane-scoped options; normal-end panes are killed
+    // anyway, so the only loss is inspectability of abnormal ends.
+  }
+
   rebalanceSurfaces(pane);
   return pane;
 }
@@ -242,7 +254,7 @@ export function closeSurface(surface: string): void {
 
 export interface PollResult {
   /** How the subagent exited */
-  reason: "done" | "sentinel" | "error";
+  reason: "done" | "sentinel" | "error" | "aborted";
   /** Shell exit code (from sentinel). 0 for file-based exits. */
   exitCode: number;
   /** Error message if reason is "error" (auto-retry exhausted, provider overload, etc.) */
@@ -265,6 +277,20 @@ function interpretExitSidecar(data: any): PollResult {
         ? data.errorMessage
         : "Subagent exited with stopReason=error (no errorMessage in sidecar).";
     return { reason: "error", exitCode: 1, errorMessage };
+  }
+  if (data?.type === "aborted") {
+    // Written by the context watchdog's hard-stop branch before shutdown:
+    // { type: "aborted", source: "context-watchdog", percent: <number> }.
+    const hasSource = typeof data.source === "string" && data.source.trim() !== "";
+    const errorMessage =
+      hasSource && typeof data.percent === "number"
+        ? `${data.source} at ${Math.round(data.percent)}% context`
+        : hasSource
+          ? String(data.source)
+          : typeof data.percent === "number"
+            ? `context watchdog at ${Math.round(data.percent)}% context`
+            : "context watchdog";
+    return { reason: "aborted", exitCode: 1, errorMessage };
   }
   return { reason: "done", exitCode: 0 };
 }

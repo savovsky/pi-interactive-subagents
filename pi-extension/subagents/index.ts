@@ -21,6 +21,7 @@ import {
   sendCommand,
   sendLongCommand,
   pollForExit,
+  type PollResult,
   closeSurface,
   shellEscape,
   readScreen,
@@ -549,13 +550,24 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
 function resolveResultPresentation(
   result: Pick<
     SubagentResult,
-    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage"
+    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "endReason"
   >,
   name: string,
 ): string {
   // Name is the persistent handle: the same name steers a running subagent or
   // resumes a finished one, so follow-ups always reference it.
   const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
+
+  if (result.endReason === "aborted") {
+    // Context-watchdog hard stop. The pane was left open (remain-on-exit) for
+    // inspection; surface the watchdog detail so the orchestrator knows the
+    // run was terminated by the watchdog, not failed by the provider.
+    return (
+      `Sub-agent "${name}" hard-stopped after ${formatElapsed(result.elapsed)} ` +
+      `(context watchdog — context budget exhausted).\n\n` +
+      `Error: ${result.errorMessage}${sessionRef}`
+    );
+  }
 
   if (result.errorMessage) {
     // Auto-retry exhausted or other agent-loop error. The subagent did not
@@ -592,6 +604,8 @@ interface SubagentResult {
   error?: string;
   /** Provider/agent error message when auto-retry exhausted (overload, rate limit, etc.). */
   errorMessage?: string;
+  /** How the poll ended (see PollResult in tmux.ts) — set when a poll result was observed. */
+  endReason?: PollResult["reason"];
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
 }
@@ -1543,6 +1557,12 @@ async function watchSubagent(
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
+    // Abnormal end (sidecar aborted/error, or a non-zero sentinel exit): leave
+    // the pane open (remain-on-exit keeps the last screen) so the author can
+    // inspect it; normal completions keep today's kill.
+    const abnormalEnd =
+      result.reason === "aborted" || result.reason === "error" || result.exitCode !== 0;
+
     if (running.cli === "claude") {
       // Claude Code result extraction
       let summary = "";
@@ -1573,10 +1593,12 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      closeSurface(surface);
+      if (!abnormalEnd) {
+        closeSurface(surface);
+      }
       runningSubagents.delete(running.id);
 
-      return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
+      return { name, task, summary, exitCode: result.exitCode, elapsed, endReason: result.reason, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
     }
 
     // Pi subagent result extraction
@@ -1585,23 +1607,29 @@ async function watchSubagent(
       const allEntries = getNewEntries(sessionFile, 0);
       summary =
         findLastAssistantMessage(allEntries) ??
-        (result.errorMessage
+        (result.reason === "aborted"
+          ? `Sub-agent hard-stopped${result.errorMessage ? `: ${result.errorMessage}` : ""}`
+          : result.errorMessage
+            ? `Subagent error: ${result.errorMessage}`
+            : result.exitCode !== 0
+              ? `Sub-agent exited with code ${result.exitCode}`
+              : "Sub-agent exited without output");
+    } else {
+      summary = result.reason === "aborted"
+        ? `Sub-agent hard-stopped${result.errorMessage ? `: ${result.errorMessage}` : ""}`
+        : result.errorMessage
           ? `Subagent error: ${result.errorMessage}`
           : result.exitCode !== 0
             ? `Sub-agent exited with code ${result.exitCode}`
-            : "Sub-agent exited without output");
-    } else {
-      summary = result.errorMessage
-        ? `Subagent error: ${result.errorMessage}`
-        : result.exitCode !== 0
-          ? `Sub-agent exited with code ${result.exitCode}`
-          : "Sub-agent exited without output";
+            : "Sub-agent exited without output";
     }
 
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    closeSurface(surface);
+    if (!abnormalEnd) {
+      closeSurface(surface);
+    }
     runningSubagents.delete(running.id);
 
     return {
@@ -1612,6 +1640,7 @@ async function watchSubagent(
       ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
       exitCode: result.exitCode,
       elapsed,
+      endReason: result.reason,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
       ...(stats ? { stats } : {}),
     };
@@ -2379,7 +2408,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // like the in-process extension. Failure: surface the failure reason.
         let header: string;
         if (failed) {
-          const reason = errorMessage ? "failed (provider/agent error)" : `failed (exit ${exitCode})`;
+          const reason = details.endReason === "aborted"
+            ? "hard-stopped (context watchdog)"
+            : errorMessage
+              ? "failed (provider/agent error)"
+              : `failed (exit ${exitCode})`;
           header = `${titleSegment}${theme.fg("error", reason)} ${theme.fg("dim", `· ${elapsed}`)}`;
         } else {
           const toolPart = stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;
@@ -2411,6 +2444,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           .replace(
             new RegExp(
               `^Sub-agent "${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" failed after ${elapsed} \\(provider/agent error — auto-retry exhausted\\)\\.\\n\\n`,
+            ),
+            "",
+          )
+          .replace(
+            new RegExp(
+              `^Sub-agent "${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" hard-stopped after ${elapsed} \\(context watchdog — context budget exhausted\\)\\.\\n\\n`,
             ),
             "",
           );
