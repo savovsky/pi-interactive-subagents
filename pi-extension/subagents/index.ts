@@ -869,6 +869,9 @@ function applySandboxToParts(
       const extPath = getToolExtensionPath(tool);
       if (extPath && existsSync(extPath)) extPaths.add(extPath);
     }
+    // Restricted panes bypass global extension discovery (--no-extensions), so the context-watchdog must ride the -e whitelist (2026-12-15, watchdog test finding).
+    const watchdogPath = join(getAgentConfigDir(), "extensions", "context-watchdog.ts");
+    if (existsSync(watchdogPath)) extPaths.add(watchdogPath);
     for (const extPath of extPaths) {
       parts.push("-e", shellEscape(extPath));
     }
