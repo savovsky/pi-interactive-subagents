@@ -259,6 +259,9 @@ export interface PollResult {
   exitCode: number;
   /** Error message if reason is "error" (auto-retry exhausted, provider overload, etc.) */
   errorMessage?: string;
+  /** Sidecar `source` when reason is "aborted" (e.g. "context-watchdog") — lets the
+   * watcher distinguish a watchdog hard stop from any other abort source. */
+  source?: string;
 }
 
 /**
@@ -290,7 +293,12 @@ function interpretExitSidecar(data: any): PollResult {
           : typeof data.percent === "number"
             ? `context watchdog at ${Math.round(data.percent)}% context`
             : "context watchdog";
-    return { reason: "aborted", exitCode: 1, errorMessage };
+    return {
+      reason: "aborted",
+      exitCode: 1,
+      errorMessage,
+      ...(hasSource ? { source: data.source.trim() } : {}),
+    };
   }
   return { reason: "done", exitCode: 0 };
 }

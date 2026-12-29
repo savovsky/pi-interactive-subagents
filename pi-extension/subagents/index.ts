@@ -31,6 +31,8 @@ import {
   countSessionEntryLines,
   findLastAssistantMessage,
   getNewEntries,
+  type MessageEntry,
+  type SessionEntry,
   getSessionId,
   readNameRegistry,
   readSubagentLoadout,
@@ -547,10 +549,72 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
   return ` stalled${detail}${duration} `;
 }
 
+/** Bounded excerpt length for the salvage digest's last-assistant text. */
+const SALVAGE_DIGEST_EXCERPT_CHARS = 1200;
+/** How many touched-file paths the salvage digest lists before collapsing into "+N more". */
+const SALVAGE_DIGEST_MAX_FILES = 15;
+
+/**
+ * Decide whether to close the subagent's pane at the end of a run.
+ *
+ * Only the context-watchdog hard stop auto-closes: the kill itself delivers the
+ * salvage digest, and the pane would otherwise linger forever as a dead shell
+ * (a resume after a watchdog kill is proven useless). Every other abnormal end
+ * (provider/agent error, non-zero exit, an abort from any other source) keeps
+ * the pane open — remain-on-exit keeps the last screen so the author can
+ * inspect it. Normal completions close as always.
+ *
+ * Pure so tests can exercise the decision without tmux.
+ */
+function shouldClosePaneOnEnd(result: {
+  reason?: PollResult["reason"];
+  source?: string;
+  exitCode: number;
+}): boolean {
+  if (result.reason === "aborted" && result.source === "context-watchdog") return true;
+  return !(result.reason === "aborted" || result.reason === "error" || result.exitCode !== 0);
+}
+
+/**
+ * Build the minimal salvage digest delivered to the orchestrator when the
+ * context watchdog hard-stops a subagent: the last assistant message (bounded
+ * excerpt — the work state at the moment of the kill) plus the file paths
+ * touched by edit/write tool calls (deduped, capped). Pure so tests can
+ * exercise it without tmux or a live session.
+ */
+function buildSalvageDigest(entries: SessionEntry[]): string | undefined {
+  const lastAssistant = findLastAssistantMessage(entries);
+  const filesTouched: string[] = [];
+  for (const entry of entries) {
+    if (entry.type !== "message") continue;
+    const msg = (entry as MessageEntry).message;
+    if (msg.role !== "assistant") continue;
+    for (const block of msg.content) {
+      if (block.type !== "toolCall") continue;
+      const toolName = (block as { name?: unknown }).name;
+      if (toolName !== "edit" && toolName !== "write") continue;
+      const path = (block as { arguments?: { path?: unknown } }).arguments?.path;
+      if (typeof path === "string" && path.trim() !== "" && !filesTouched.includes(path)) {
+        filesTouched.push(path);
+      }
+    }
+  }
+
+  if (!lastAssistant && filesTouched.length === 0) return undefined;
+
+  const excerpt = lastAssistant
+    ? lastAssistant.trim().slice(0, SALVAGE_DIGEST_EXCERPT_CHARS)
+    : "(no assistant text captured)";
+  const shown = filesTouched.slice(0, SALVAGE_DIGEST_MAX_FILES);
+  const more = filesTouched.length - shown.length;
+  const filesPart = shown.length > 0 ? shown.join(", ") + (more > 0 ? ` (+${more} more)` : "") : "none";
+  return `Salvage digest: ${excerpt} | Files touched: ${filesPart}`;
+}
+
 function resolveResultPresentation(
   result: Pick<
     SubagentResult,
-    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "endReason"
+    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "endReason" | "salvageDigest"
   >,
   name: string,
 ): string {
@@ -559,13 +623,15 @@ function resolveResultPresentation(
   const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
 
   if (result.endReason === "aborted") {
-    // Context-watchdog hard stop. The pane was left open (remain-on-exit) for
-    // inspection; surface the watchdog detail so the orchestrator knows the
-    // run was terminated by the watchdog, not failed by the provider.
+    // Context-watchdog hard stop. The pane is auto-closed by the watcher and
+    // the orchestrator gets a salvage digest out of the kill itself (work
+    // state + files touched) so it can recover from the working tree without
+    // a useless resume.
+    const digestLine = result.salvageDigest ? `\n\n${result.salvageDigest}` : "";
     return (
       `Sub-agent "${name}" hard-stopped after ${formatElapsed(result.elapsed)} ` +
       `(context watchdog — context budget exhausted).\n\n` +
-      `Error: ${result.errorMessage}${sessionRef}`
+      `Error: ${result.errorMessage}${digestLine}${sessionRef}`
     );
   }
 
@@ -606,6 +672,8 @@ interface SubagentResult {
   errorMessage?: string;
   /** How the poll ended (see PollResult in tmux.ts) — set when a poll result was observed. */
   endReason?: PollResult["reason"];
+  /** Salvage digest (last-assistant excerpt + files touched) set on a watchdog hard stop. */
+  salvageDigest?: string;
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
 }
@@ -1158,6 +1226,8 @@ export const __test__ = {
   handleSubagentSteer,
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
+  shouldClosePaneOnEnd,
+  buildSalvageDigest,
   runningSubagents,
   formatElapsed,
   formatTokens,
@@ -1557,11 +1627,17 @@ async function watchSubagent(
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
-    // Abnormal end (sidecar aborted/error, or a non-zero sentinel exit): leave
-    // the pane open (remain-on-exit keeps the last screen) so the author can
-    // inspect it; normal completions keep today's kill.
-    const abnormalEnd =
-      result.reason === "aborted" || result.reason === "error" || result.exitCode !== 0;
+    // Pane disposition at end of run: only the context-watchdog hard stop
+    // auto-closes (the kill delivers the salvage digest; the pane would
+    // otherwise linger forever as a dead shell). Every other abnormal end
+    // (sidecar error, non-zero sentinel exit, an abort from any other source)
+    // leaves the pane open (remain-on-exit keeps the last screen) so the
+    // author can inspect it; normal completions keep today's kill.
+    const closePane = shouldClosePaneOnEnd({
+      reason: result.reason,
+      source: result.source,
+      exitCode: result.exitCode,
+    });
 
     if (running.cli === "claude") {
       // Claude Code result extraction
@@ -1593,7 +1669,7 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      if (!abnormalEnd) {
+      if (closePane) {
         closeSurface(surface);
       }
       runningSubagents.delete(running.id);
@@ -1602,9 +1678,9 @@ async function watchSubagent(
     }
 
     // Pi subagent result extraction
+    const allEntries = existsSync(sessionFile) ? getNewEntries(sessionFile, 0) : null;
     let summary: string;
-    if (existsSync(sessionFile)) {
-      const allEntries = getNewEntries(sessionFile, 0);
+    if (allEntries) {
       summary =
         findLastAssistantMessage(allEntries) ??
         (result.reason === "aborted"
@@ -1627,7 +1703,15 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    if (!abnormalEnd) {
+    // Salvage digest for a watchdog hard stop: the session file is already
+    // parsed above, so fold the last assistant text + touched files into the
+    // result; resolveResultPresentation appends it to the boss-readable text.
+    const salvageDigest =
+      result.reason === "aborted" && allEntries
+        ? buildSalvageDigest(allEntries)
+        : undefined;
+
+    if (closePane) {
       closeSurface(surface);
     }
     runningSubagents.delete(running.id);
@@ -1642,6 +1726,7 @@ async function watchSubagent(
       elapsed,
       endReason: result.reason,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      ...(salvageDigest ? { salvageDigest } : {}),
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {

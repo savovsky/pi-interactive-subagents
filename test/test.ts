@@ -1786,7 +1786,165 @@ describe("tmux.ts interpretExitSidecar", () => {
     assert.deepEqual(interpretExitSidecar({}), { reason: "done", exitCode: 0 });
     assert.deepEqual(interpretExitSidecar(null), { reason: "done", exitCode: 0 });
   });
+
+  it("decodes the watchdog aborted sidecar and carries its source", () => {
+    // The watchdog hard-stop branch writes { type: "aborted", source:
+    // "context-watchdog", percent }. The source must ride through so the
+    // watcher can distinguish a watchdog kill from any other abort source.
+    assert.deepEqual(
+      interpretExitSidecar({ type: "aborted", source: "context-watchdog", percent: 21.4 }),
+      {
+        reason: "aborted",
+        exitCode: 1,
+        errorMessage: "context-watchdog at 21% context",
+        source: "context-watchdog",
+      },
+    );
+  });
+
+  it("omits the source key when the aborted sidecar has no source", () => {
+    const result = interpretExitSidecar({ type: "aborted", percent: 20 });
+    assert.equal(result.reason, "aborted");
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.source, undefined);
+    assert.match(result.errorMessage ?? "", /context watchdog/);
+  });
 });
+
+describe("watchdog hard stop: pane close + salvage digest", () => {
+  function assistantEntry(content: any[]): object {
+    return { type: "message", id: "e", message: { role: "assistant", content } };
+  }
+
+  function toolCall(name: string, args: object): object {
+    return { type: "toolCall", id: "tc", name, arguments: args };
+  }
+
+  it("closes the pane only for a watchdog hard stop", () => {
+    const testApi = (subagentsModule as any).__test__;
+
+    // Watchdog hard stop: the kill delivers the salvage digest — close it.
+    assert.equal(
+      testApi.shouldClosePaneOnEnd({ reason: "aborted", source: "context-watchdog", exitCode: 1 }),
+      true,
+    );
+    // Aborted from another source (or no source): keep open for inspection.
+    assert.equal(testApi.shouldClosePaneOnEnd({ reason: "aborted", exitCode: 1 }), false);
+    assert.equal(
+      testApi.shouldClosePaneOnEnd({ reason: "aborted", source: "something-else", exitCode: 1 }),
+      false,
+    );
+    // Provider/agent error: keep open (remain-on-exit keeps the last screen).
+    assert.equal(testApi.shouldClosePaneOnEnd({ reason: "error", exitCode: 1 }), false);
+    // Non-zero sentinel exit: keep open.
+    assert.equal(testApi.shouldClosePaneOnEnd({ reason: "done", exitCode: 3 }), false);
+    // Clean completions keep today's kill.
+    assert.equal(testApi.shouldClosePaneOnEnd({ reason: "done", exitCode: 0 }), true);
+    assert.equal(testApi.shouldClosePaneOnEnd({ reason: "sentinel", exitCode: 0 }), true);
+  });
+
+  it("builds a salvage digest from the last assistant text and edit/write paths", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const entries = [
+      { type: "message", id: "u", message: { role: "user", content: [{ type: "text", text: "go" }] } },
+      assistantEntry([toolCall("read", { path: "src/only-read.ts" })]),
+      assistantEntry([
+        toolCall("edit", { path: "src/a.ts" }),
+        toolCall("write", { path: "src/a.ts" }), // duplicate path — deduped
+        toolCall("write", { path: "src/b.ts" }),
+      ]),
+      assistantEntry([{ type: "text", text: "Mid-work state: a.ts and b.ts are rewritten; tests pending." }]),
+    ];
+
+    const digest = testApi.buildSalvageDigest(entries);
+    assert.ok(digest, "expected a digest for entries with assistant text + edits");
+    assert.match(digest, /^Salvage digest: Mid-work state/);
+    assert.match(digest, /Files touched: src\/a\.ts, src\/b\.ts/);
+    assert.doesNotMatch(digest, /only-read\.ts/); // read tool calls are not touched files
+    assert.equal(digest!.split("src/a.ts").length - 1, 1); // deduped
+  });
+
+  it("caps the touched-file list at 15 and collapses the rest into +N more", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const paths = Array.from({ length: 17 }, (_, i) => `src/f${i}.ts`);
+    const entries = [
+      ...paths.map((path) => assistantEntry([toolCall("write", { path })])),
+      assistantEntry([{ type: "text", text: "work state" }]),
+    ];
+
+    const digest = testApi.buildSalvageDigest(entries) ?? "";
+    assert.match(digest, /\+2 more\)$/);
+    assert.doesNotMatch(digest, /f15\.ts/); // 17th file collapsed into the count
+    assert.match(digest, /f14\.ts/);
+  });
+
+  it("truncates the last assistant excerpt to the bounded length", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const longText = "x".repeat(4000) + "TAIL-MARKER";
+    const entries = [assistantEntry([{ type: "text", text: longText }])];
+
+    const digest = testApi.buildSalvageDigest(entries) ?? "";
+    assert.doesNotMatch(digest, /TAIL-MARKER/);
+    // Fixed overhead ("Salvage digest: " + " | Files touched: none") plus the excerpt bound.
+    assert.ok(digest.length < 1200 + 40, `digest too long: ${digest.length}`);
+  });
+
+  it("returns undefined when there is nothing to salvage", () => {
+    const testApi = (subagentsModule as any).__test__;
+    assert.equal(testApi.buildSalvageDigest([]), undefined);
+    assert.equal(
+      testApi.buildSalvageDigest([
+        { type: "message", id: "u", message: { role: "user", content: [{ type: "text", text: "go" }] } },
+      ]),
+      undefined,
+    );
+  });
+
+  it("appends the salvage digest to the hard-stopped presentation", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const presentation = testApi.resolveResultPresentation(
+      {
+        exitCode: 1,
+        elapsed: 30,
+        summary: "Mid-work state",
+        sessionFile: "/tmp/subagent.jsonl",
+        endReason: "aborted",
+        errorMessage: "context-watchdog at 21% context",
+        salvageDigest: "Salvage digest: Mid-work state | Files touched: src/a.ts, src/b.ts",
+      },
+      "Worker",
+    );
+
+    assert.match(presentation, /Sub-agent "Worker" hard-stopped after 30s/);
+    assert.match(presentation, /context watchdog — context budget exhausted/);
+    assert.match(presentation, /Error: context-watchdog at 21% context/);
+    assert.match(presentation, /Salvage digest: Mid-work state \| Files touched: src\/a\.ts, src\/b\.ts/);
+    assert.match(presentation, /subagent_message\(\{ name: "Worker"/);
+    // Order: header → Error → digest → follow-up ref.
+    const errorAt = presentation.indexOf("Error: ");
+    const digestAt = presentation.indexOf("Salvage digest:");
+    const followUpAt = presentation.indexOf("Follow up with subagent_message");
+    assert.ok(errorAt < digestAt && digestAt < followUpAt, "digest must sit between Error and follow-up ref");
+  });
+
+  it("omits the digest line when no salvage digest was captured", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const presentation = testApi.resolveResultPresentation(
+      {
+        exitCode: 1,
+        elapsed: 30,
+        summary: "Sub-agent hard-stopped",
+        endReason: "aborted",
+        errorMessage: "context watchdog",
+      },
+      "Worker",
+    );
+
+    assert.match(presentation, /hard-stopped/);
+    assert.doesNotMatch(presentation, /Salvage digest:/);
+  });
+});
+
 describe("commands", () => {
   it("/subagent emits a spawn tool call for a known agent", () => {
     const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
